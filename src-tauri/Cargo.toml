@@ -62,3 +62,8 @@ tracing-appender = "0.2.4"
 tracing-log = "0.2.0"
 tauri-plugin-autostart = "2.5.1"
 sha2 = "0.10"
+clap = { version = "4", features = ["derive"] }
+
+[[bin]]
+name = "antigravity-headless"
+path = "src/bin/headless.rs"

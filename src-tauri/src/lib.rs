@@ -2,7 +2,7 @@ mod models;
 mod modules;
 mod commands;
 mod utils;
-mod proxy;  // 反代服务模块
+pub mod proxy;  // 反代服务模块
 pub mod error;
 
 use tauri::Manager;
@@ -132,4 +132,79 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+/// 无头模式启动（不启动 GUI）
+///
+/// 在没有图形界面的环境下直接运行反代服务。
+/// 配置来自 ~/.antigravity_tools/gui_config.json
+pub async fn run_headless(
+    port_override: Option<u16>,
+    lan_override: Option<bool>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // 1. 初始化日志
+    modules::logger::init_logger();
+    info!("Starting Antigravity Tools in headless mode...");
+
+    // 2. 加载配置
+    let mut config = modules::config::load_app_config()
+        .map_err(|e| format!("Failed to load config: {}", e))?;
+
+    // 应用命令行覆盖
+    if let Some(port) = port_override {
+        config.proxy.port = port;
+    }
+    if let Some(lan) = lan_override {
+        config.proxy.allow_lan_access = lan;
+    }
+
+    // 3. 初始化 TokenManager
+    let app_data_dir = modules::account::get_data_dir()?;
+    let _ = modules::account::get_accounts_dir()?;
+    let token_manager = std::sync::Arc::new(proxy::TokenManager::new(app_data_dir));
+    token_manager.update_sticky_config(config.proxy.scheduling.clone()).await;
+
+    // 4. 加载账户
+    let active_accounts = token_manager.load_accounts().await
+        .map_err(|e| format!("Failed to load accounts: {}", e))?;
+
+    // 检查是否有可用账户或 z.ai
+    let zai_enabled = config.proxy.zai.enabled
+        && !matches!(config.proxy.zai.dispatch_mode, proxy::ZaiDispatchMode::Off);
+    if active_accounts == 0 && !zai_enabled {
+        return Err("No available accounts. Add accounts via GUI first, then copy ~/.antigravity_tools/ to this machine.".into());
+    }
+
+    // 5. 创建 Monitor（无 AppHandle）
+    let monitor = std::sync::Arc::new(proxy::monitor::ProxyMonitor::new(1000, None));
+    monitor.set_enabled(config.proxy.enable_logging);
+
+    // 6. 启动 Axum 服务器
+    let bind_addr = config.proxy.get_bind_address();
+    let (axum_server, server_handle) = proxy::AxumServer::start(
+        bind_addr.to_string(),
+        config.proxy.port,
+        token_manager,
+        config.proxy.anthropic_mapping.clone(),
+        config.proxy.openai_mapping.clone(),
+        config.proxy.custom_mapping.clone(),
+        config.proxy.request_timeout,
+        config.proxy.upstream_proxy.clone(),
+        proxy::ProxySecurityConfig::from_proxy_config(&config.proxy),
+        config.proxy.zai.clone(),
+        monitor,
+    ).await.map_err(|e| format!("Failed to start server: {}", e))?;
+
+    info!("Proxy service started on http://{}:{}", bind_addr, config.proxy.port);
+    info!("Active accounts: {}", active_accounts);
+    info!("Press Ctrl+C to stop");
+
+    // 7. 等待关闭信号
+    tokio::signal::ctrl_c().await?;
+    info!("Shutting down...");
+
+    axum_server.stop();
+    let _ = server_handle.await;
+
+    Ok(())
 }

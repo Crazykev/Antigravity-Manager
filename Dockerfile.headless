@@ -1,0 +1,79 @@
+# Antigravity Tools - Headless Proxy Service
+# 多阶段构建: 编译阶段 + 运行时阶段
+
+# ============================================
+# 阶段 1: 构建环境
+# ============================================
+FROM ubuntu:24.04 AS builder
+
+# 避免交互式提示
+ENV DEBIAN_FRONTEND=noninteractive
+
+# 安装构建依赖
+RUN apt-get update && apt-get install -y \
+    curl \
+    build-essential \
+    pkg-config \
+    libssl-dev \
+    libgtk-3-dev \
+    libwebkit2gtk-4.1-dev \
+    libayatana-appindicator3-dev \
+    librsvg2-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# 安装 Rust
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+ENV PATH="/root/.cargo/bin:${PATH}"
+
+# 复制源代码
+WORKDIR /app
+COPY src-tauri/Cargo.toml src-tauri/Cargo.lock ./src-tauri/
+COPY src-tauri/src ./src-tauri/src
+COPY src-tauri/icons ./src-tauri/icons
+COPY src-tauri/tauri.conf.json ./src-tauri/
+COPY src-tauri/build.rs ./src-tauri/
+COPY src/locales ./src/locales
+
+# 创建虚拟前端目录（Tauri 构建需要）
+RUN mkdir -p dist && echo '<!DOCTYPE html><html></html>' > dist/index.html
+
+# 构建 headless 二进制
+WORKDIR /app/src-tauri
+RUN cargo build --release --bin antigravity-headless
+
+# ============================================
+# 阶段 2: 运行时环境 (精简)
+# ============================================
+FROM ubuntu:24.04 AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# 只安装运行时依赖（不含开发包）
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    libssl3 \
+    libgtk-3-0 \
+    libwebkit2gtk-4.1-0 \
+    libayatana-appindicator3-1 \
+    libjavascriptcoregtk-4.1-0 \
+    libsoup-3.0-0 \
+    && rm -rf /var/lib/apt/lists/* \
+    && apt-get clean
+
+# 从构建阶段复制二进制
+COPY --from=builder /app/src-tauri/target/release/antigravity-headless /usr/local/bin/
+
+# 创建数据目录
+RUN mkdir -p /root/.antigravity_tools
+
+WORKDIR /root
+
+# 暴露默认端口
+EXPOSE 8045
+
+# 数据卷（用于持久化配置和账户）
+VOLUME ["/root/.antigravity_tools"]
+
+# 默认启动命令
+ENTRYPOINT ["antigravity-headless"]
+CMD ["--lan"]
